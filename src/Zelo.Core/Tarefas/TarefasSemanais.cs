@@ -148,7 +148,6 @@ public sealed class AtualizacaoProgramas : Tarefa
     {
         try { Estado.Gravar(EstadoTravados, t); } catch { }
     }
-    }
 
     protected override async Task<ResultadoTarefa> ExecutarInternoAsync(Contexto ctx, CancellationToken ct)
     {
