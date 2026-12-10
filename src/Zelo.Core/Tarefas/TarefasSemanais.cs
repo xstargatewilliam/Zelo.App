@@ -132,7 +132,22 @@ public sealed class AtualizacaoProgramas : Tarefa
     /// <summary>Um programa com atualização disponível, lido da tabela do "winget upgrade".</summary>
     internal sealed record PacoteWinget(string Nome, string Id, string Versao, string Disponivel);
 
-    private static readonly TimeSpan LimitePorPrograma = TimeSpan.FromMinutes(15);
+    /// <summary>
+    /// Limite para cada programa. Atualizações normais levam de segundos a poucos minutos; passou disso, quase
+    /// sempre é um instalador esperando uma resposta numa janela que o serviço não consegue mostrar.
+    /// </summary>
+    private static readonly TimeSpan LimitePorPrograma = TimeSpan.FromMinutes(10);
+
+    /// <summary>Programas cuja atualização travou: Id → versão que travou. Não são tentados de novo nessa versão.</summary>
+    internal const string EstadoTravados = "winget-travados";
+
+    internal static Dictionary<string, string> LerTravados() =>
+        Estado.Ler<Dictionary<string, string>>(EstadoTravados) ?? new Dictionary<string, string>();
+
+    private static void GravarTravados(Dictionary<string, string> t)
+    {
+        try { Estado.Gravar(EstadoTravados, t); } catch { }
+    }
 
     protected override async Task<ResultadoTarefa> ExecutarInternoAsync(Contexto ctx, CancellationToken ct)
     {
@@ -156,8 +171,11 @@ public sealed class AtualizacaoProgramas : Tarefa
         ctx.Log($"   winget: {pacotes.Count} programa(s) com atualização: {string.Join(", ", pacotes.Select(p => p.Id))}");
         if (pacotes.Count == 0) return Res(StatusTarefa.Ok, "Todos os programas já estavam atualizados.");
 
-        var componentes = pacotes.Where(p => Frameworks.Any(fw => p.Id.StartsWith(fw, StringComparison.OrdinalIgnoreCase))).ToList();
-        var programas = pacotes.Except(componentes).ToList();
+        var componentes = pacotes.Where(p => Frameworks.Any(fw => p.Id.StartsWith(fw.TrimEnd('…'), StringComparison.OrdinalIgnoreCase))).ToList();
+        // O winget corta Ids longos com "…" quando a tabela não cabe: esses não dá para pedir pelo Id exato.
+        var cortados = pacotes.Except(componentes).Where(p => p.Id.EndsWith('…')).ToList();
+        var programas = pacotes.Except(componentes).Except(cortados).ToList();
+        foreach (var c in cortados) ctx.Log($"   winget: {c.Nome} ficou de fora: o winget cortou o identificador ({c.Id}).");
         if (ctx.Simulacao)
             return Res(StatusTarefa.Ok, $"[Simulação] {programas.Count} programa(s) com atualização.",
                 programas.Select(p => $"{p.Nome}: {p.Versao} → {p.Disponivel}").ToList());
@@ -166,10 +184,36 @@ public sealed class AtualizacaoProgramas : Tarefa
         var det = new List<string>();
         int ok = 0;
         var falhas = new List<string>();
+        var aMao = new List<string>();
+        var adiados = new List<string>();
+        var travados = new Dictionary<string, string>(LerTravados(), StringComparer.OrdinalIgnoreCase);
+
+        // Se outra instalação está em andamento (sua ou do Windows Update), não começa: só daria "1618" em todos.
+        if (InstaladorDoWindows.Ocupado() == true && !await InstaladorDoWindows.EsperarLivreAsync(TimeSpan.FromMinutes(3), ct))
+        {
+            ctx.Log("   winget: o Windows Installer está ocupado com outra instalação; os programas ficam para a próxima revisão.");
+            return Res(StatusTarefa.Aviso, "Outra instalação estava em andamento no Windows; os programas ficam para a próxima revisão.",
+                new List<string> { "Se isso se repetir e nenhuma instalação estiver aberta, reinicie o PC (Iniciar → Energia → Reiniciar; \"Desligar\" não resolve)." });
+        }
+
         foreach (var p in programas)
         {
             ct.ThrowIfCancellationRequested();
+            if (travados.TryGetValue(p.Id, out var versaoTravada) && versaoTravada == p.Disponivel)
+            {
+                aMao.Add($"{p.Nome} ({p.Versao} → {p.Disponivel}): a atualização travou na última tentativa; atualize abrindo o próprio programa ou pelo site do fabricante");
+                ctx.Log($"   winget: {p.Nome} {p.Disponivel} travou na última tentativa; fica de fora até sair outra versão.");
+                continue;
+            }
+            // Não começa uma instalação com o Windows Installer ocupado (por você ou por outro programa).
+            if (InstaladorDoWindows.Ocupado() == true && !await InstaladorDoWindows.EsperarLivreAsync(TimeSpan.FromMinutes(2), ct))
+            {
+                adiados.Add(p.Nome);
+                ctx.Log($"   winget: {p.Nome} fica para a próxima revisão: o Windows Installer está ocupado com outra instalação.");
+                continue;
+            }
             ctx.Log($"   winget: atualizando {p.Nome} [{p.Id}] {p.Versao} → {p.Disponivel}");
+            var inicio = DateTime.Now;
             using var limite = CancellationTokenSource.CreateLinkedTokenSource(ct);
             limite.CancelAfter(LimitePorPrograma);
             SaidaProcesso r;
@@ -181,18 +225,31 @@ public sealed class AtualizacaoProgramas : Tarefa
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                var msg = $"{p.Nome}: passou de {LimitePorPrograma.TotalMinutes:0} minutos e foi interrompido. O instalador provavelmente abriu uma janela, que o serviço não consegue mostrar.";
-                falhas.Add(msg);
-                ctx.Log("   winget: " + msg);
+                ctx.Log($"   winget: {p.Nome} passou de {LimitePorPrograma.TotalMinutes:0} minutos e foi interrompido (o instalador provavelmente abriu uma janela, que o serviço não consegue mostrar).");
+                // Encerrar o winget não basta: a instalação pode continuar presa no Windows Installer e barrar
+                // todas as outras do PC. Libera antes de seguir.
+                var liberacao = await InstaladorDoWindows.LiberarAsync(inicio, ctx.Log, ct);
+                ctx.Log("   winget: " + liberacao);
+                travados[p.Id] = p.Disponivel;
+                GravarTravados(travados);
+                falhas.Add($"{p.Nome}: travou e foi interrompido depois de {LimitePorPrograma.TotalMinutes:0} minutos. {liberacao} Nas próximas revisões, o Zelo não tenta de novo esta versão; atualize abrindo o próprio programa.");
                 continue;
             }
 
-            if (r.Codigo == 0 || InstalouComSucesso(r.Saida) || unchecked((uint)r.Codigo) is 0x8A150109 or 0x8A15010A)
+            if (r.Codigo == 0 || InstalouComSucesso(r.Saida) || unchecked((uint)r.Codigo) is 0x8A150109 or 0x8A15010A or 0x8A15010D)
             {
                 ok++;
+                if (travados.Remove(p.Id)) GravarTravados(travados);
                 det.Add($"Atualizado: {p.Nome} ({p.Versao} → {p.Disponivel})"
                         + (unchecked((uint)r.Codigo) is 0x8A150109 or 0x8A15010A ? " — termina depois de reiniciar o PC" : ""));
                 ctx.Log($"   winget: {p.Nome} atualizado.");
+            }
+            else if (SoAMao(r.Codigo))
+            {
+                // Não é falha passageira: o winget nunca vai conseguir trocar por cima. Repetir toda semana
+                // como "falhou" só gera alarme; o relatório diz o que fazer.
+                aMao.Add($"{p.Nome} ({p.Versao} → {p.Disponivel}): {ExplicarCodigo(r.Codigo)}");
+                ctx.Log($"   winget: {p.Nome} precisa ser atualizado à mão: {ExplicarCodigo(r.Codigo)} (0x{r.Codigo:X8})");
             }
             else
             {
@@ -204,13 +261,21 @@ public sealed class AtualizacaoProgramas : Tarefa
         }
 
         det.AddRange(falhas.Select(f => "FALHOU: " + f));
+        det.AddRange(aMao.Select(f => "À mão: " + f));
+        det.AddRange(adiados.Select(n => $"Para a próxima revisão: {n} — o Windows estava ocupado com outra instalação"));
         det.AddRange(componentes.Select(c => $"Ignorado: {c.Nome} — o Windows ou a Microsoft atualizam sozinhos"));
+        det.AddRange(cortados.Select(c => $"Ignorado: {c.Nome} — o winget não mostrou o identificador inteiro; atualize abrindo o próprio programa"));
         if (falhas.Count > 0)
         {
             det.Add("Os detalhes de cada falha estão em Registro (no menu do Zelo).");
             det.Add("Esses programas podem ser atualizados abrindo o próprio programa, ou pelo Terminal com \"winget upgrade --all\".");
-            return Res(StatusTarefa.Aviso, $"{ok} programa(s) atualizado(s); {falhas.Count} não puderam ser atualizados.", det);
+            return Res(StatusTarefa.Aviso, $"{ok} programa(s) atualizado(s); {falhas.Count} não puderam ser atualizados"
+                + (aMao.Count > 0 ? $"; {aMao.Count} só à mão." : "."), det);
         }
+        if (adiados.Count > 0)
+            return Res(StatusTarefa.Aviso, $"{ok} programa(s) atualizado(s); {adiados.Count} ficaram para a próxima revisão (o Windows estava ocupado com outra instalação).", det);
+        if (aMao.Count > 0)
+            return Res(StatusTarefa.Ok, $"{ok} programa(s) atualizado(s); {aMao.Count} só podem ser atualizados à mão (veja os detalhes).", det);
         return Res(StatusTarefa.Ok, $"{ok} programa(s) atualizado(s).", det);
     }
 
@@ -261,15 +326,20 @@ public sealed class AtualizacaoProgramas : Tarefa
             var versao = Corte(l, cVer, cDisp);
             var disp = Corte(l, cDisp, cFim);
             // A linha de rodapé ("2 atualizações disponíveis.") não tem um Id válido nessa coluna.
-            if (!System.Text.RegularExpressions.Regex.IsMatch(id, @"^[\w.+-]{2,}$") || versao.Length == 0 || disp.Length == 0) continue;
+            // Um Id cortado ("Microsoft.VCRedist.2015+…") entra na lista para ser relatado, não atualizado.
+            if (!System.Text.RegularExpressions.Regex.IsMatch(id, @"^[\w.+-]{2,}…?$") || versao.Length == 0 || disp.Length == 0) continue;
             pacotes.Add(new PacoteWinget(Corte(l, 0, cId), id, versao, disp));
         }
         return pacotes;
     }
 
     /// <summary>O que significa cada código do winget, em português.</summary>
+    /// <summary>Códigos em que tentar de novo não adianta: só a pessoa resolve.</summary>
+    internal static bool SoAMao(int codigo) => unchecked((uint)codigo) is 0x8A15008E or 0x8A15010E;
+
     internal static string ExplicarCodigo(int codigo) => unchecked((uint)codigo) switch
     {
+        0x8A15008E => "a versão nova usa outro tipo de instalador que o instalado, e o winget não troca por cima. Se o programa veio da Microsoft Store, a Loja atualiza sozinha; senão, atualize pelo próprio programa ou baixe a versão nova no site do fabricante",
         0 => "ok",
         0x8A15002B => "nenhuma atualização aplicável",
         0x8A15000F => "a lista de programas do winget está incompleta (rode \"winget source reset --force\" num Terminal como administrador)",
@@ -285,7 +355,7 @@ public sealed class AtualizacaoProgramas : Tarefa
         0x8A150109 or 0x8A15010A => "precisa reiniciar o PC",
         0x8A15010C => "a instalação foi cancelada",
         0x8A15010D => "a versão nova já está instalada",
-        0x8A15010E => "a versão disponível é mais antiga que a instalada",
+        0x8A15010E => "a versão disponível no winget é mais antiga que a instalada; nada a fazer",
         0x8A15010F => "bloqueado por uma política do PC",
         0xC0000135 => "o winget não consegue rodar como serviço neste PC (falta um componente do Windows; atualize o \"Instalador de Aplicativo\" pela Microsoft Store)",
         0xFFFFFFFF => "o instalador do programa falhou sem dizer o motivo",

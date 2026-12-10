@@ -138,6 +138,10 @@ public partial class MainWindow
     private readonly HashSet<PerfilUso> _perfisUso = new();
     private bool _otimCarregado;
     private bool _otimOcupado;
+    private CancellationTokenSource? _cancelarInstalacao;
+
+    /// <summary>Limite para cada programa. Passou disso, quase sempre é um instalador esperando uma resposta que ninguém vê.</summary>
+    private static readonly TimeSpan LimiteInstalacao = TimeSpan.FromMinutes(15);
 
     private static readonly Dictionary<string, string> SubGrupos = new()
     {
@@ -419,6 +423,19 @@ public partial class MainWindow
                     cancelado = true;
                     linhas.Add(LinhaResultado.Falhou("Ajustes do Windows não aplicados", r.Mensagem ?? "Não deu certo."));
                 }
+                // Recusar o aviso do Windows (ou o "Não aplicar") costuma querer dizer "pare". Apps e programas
+                // não precisam de administrador, mas só seguem se a pessoa confirmar de novo.
+                if ((cancelado || fim is null) && apps.Count + programas.Count > 0
+                    && !await PerguntarAsync("Continuar com o resto?",
+                        "Os ajustes do Windows não foram aplicados. Quer seguir com "
+                        + string.Join(" e ", new[] { apps.Count > 0 ? $"a remoção de {apps.Count} grupo(s) de apps" : "", programas.Count > 0 ? $"a instalação de {programas.Count} programa(s)" : "" }.Where(x => x.Length > 0))
+                        + "? Essa parte não precisa da confirmação do Windows.",
+                        null, "Continuar", "Parar aqui", TomDialogo.Atencao))
+                {
+                    linhas.Add(LinhaResultado.Info("Apps e programas não foram mexidos", "Você escolheu parar."));
+                    apps.Clear();
+                    programas.Clear();
+                }
                 if (fim is not null)
                 {
                     if (fim.Resultado is not null) resumo.Add(fim.Resultado);
@@ -444,7 +461,9 @@ public partial class MainWindow
                     {
                         removidos++;
                         linhas.Add(LinhaResultado.Certo("Removido: " + app.Nome));
-                        await RegistrarAsync($"Otimizar: {app.Nome} removido ({string.Join(", ", res.Removidos)}).");
+                        await RegistrarAsync(res.Removidos.Count == 0
+                            ? $"Otimizar: {app.Nome}: nenhum desses apps estava instalado."
+                            : $"Otimizar: {app.Nome}: removido(s) {string.Join(", ", res.Removidos)}.");
                     }
                     else
                     {
@@ -462,25 +481,65 @@ public partial class MainWindow
             }
             if (apps.Count > 0) resumo.Add($"{removidos} de {apps.Count} grupo(s) de apps removido(s).");
 
-            // 3) Programas, pelo winget, na conta da pessoa.
+            // 3) Programas, pelo winget, na conta da pessoa. Um por vez, com tempo à vista e botão de cancelar:
+            //    um instalador travado segura o instalador do Windows e impede qualquer outra instalação no PC.
             int instalados = 0, i = 0;
+            if (programas.Count > 0)
+            {
+                _cancelarInstalacao = new CancellationTokenSource();
+                BtnOtimDesfazerTudo.Visibility = Visibility.Collapsed;
+                BtnOtimCancelar.Visibility = Visibility.Visible;
+                BtnOtimCancelar.IsEnabled = true;
+            }
             foreach (var p in programas)
             {
                 i++;
-                TxtOtimProgresso.Text = $"Instalando {p.Nome} ({i} de {programas.Count})… pode levar alguns minutos.";
+                if (_cancelarInstalacao!.IsCancellationRequested)
+                {
+                    linhas.Add(LinhaResultado.Info("Não instalado: " + p.Nome, "Você cancelou as instalações."));
+                    continue;
+                }
                 await RegistrarAsync($"Otimizar: instalando {p.Nome} [{p.Def.WingetId}].");
-                var (codigo, saida) = await WingetAsync(
-                    $"install --id {p.Def.WingetId} -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --source winget", 30);
-                if (WingetDeuCerto(codigo))
+                var inicio = DateTime.Now;
+                string textoBase = $"Instalando {p.Nome} ({i} de {programas.Count})";
+                var relogio = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+                relogio.Tick += (_, _) =>
+                {
+                    var t = DateTime.Now - inicio;
+                    TxtOtimProgresso.Text = $"{textoBase} · {(int)t.TotalMinutes}:{t.Seconds:00}. "
+                        + (t.TotalMinutes < 3
+                            ? "Se o Windows pedir confirmação, aceite no aviso."
+                            : "Está demorando: se nenhum aviso do Windows apareceu, clique em Cancelar instalação.");
+                };
+                relogio.Start();
+                (int codigo, string saida) r;
+                try { r = await InstalarProgramaAsync(p.Def.WingetId!, _cancelarInstalacao.Token); }
+                finally { relogio.Stop(); }
+
+                if (WingetDeuCerto(r.codigo))
                 {
                     instalados++;
                     linhas.Add(LinhaResultado.Certo("Instalado: " + p.Nome));
+                    await RegistrarAsync($"Otimizar: {p.Nome} instalado.");
                 }
                 else
                 {
-                    var motivo = ResumoWinget(codigo, saida);
+                    var motivo = ResumoWinget(r.codigo, r.saida);
                     linhas.Add(LinhaResultado.Falhou(p.Nome, motivo));
                     await RegistrarAsync($"Otimizar: {p.Nome} não instalado: {motivo}");
+                }
+            }
+            BtnOtimCancelar.Visibility = Visibility.Collapsed;
+            // Uma instalação interrompida pode deixar o Windows Installer preso, barrando qualquer outra no PC.
+            if (programas.Count > 0 && (linhas.Any(l => l.Detalhe.Contains("cancelou") || l.Detalhe.Contains("foi interrompido")))
+                && InstaladorDoWindows.Ocupado() == true)
+            {
+                TxtOtimProgresso.Text = "Conferindo se o instalador do Windows ficou livre…";
+                if (!await InstaladorDoWindows.EsperarLivreAsync(TimeSpan.FromSeconds(45), CancellationToken.None))
+                {
+                    linhas.Add(LinhaResultado.Falhou("O instalador do Windows ficou ocupado",
+                        "Enquanto isso, nenhum outro programa instala (\"Outra instalação já está em andamento\"). Reinicie o PC: Iniciar → Energia → Reiniciar (\"Desligar\" não resolve)."));
+                    await RegistrarAsync("Otimizar: o Windows Installer continuou ocupado depois de interromper a instalação; pedido para reiniciar o PC.");
                 }
             }
             if (programas.Count > 0) resumo.Add($"{instalados} de {programas.Count} programa(s) instalado(s).");
@@ -492,6 +551,9 @@ public partial class MainWindow
         finally
         {
             _otimOcupado = false;
+            BtnOtimCancelar.Visibility = Visibility.Collapsed;
+            _cancelarInstalacao?.Dispose();
+            _cancelarInstalacao = null;
         }
 
         TxtOtimProgresso.Text = string.Join(" ", resumo);
@@ -645,7 +707,31 @@ public partial class MainWindow
         AtualizarContagemOtim();
     }
 
-    private static async Task<(int codigo, string saida)> WingetAsync(string argumentos, int minutos)
+    private void OtimCancelar_Click(object sender, RoutedEventArgs e)
+    {
+        if (_cancelarInstalacao is null) return;
+        BtnOtimCancelar.IsEnabled = false;
+        TxtOtimProgresso.Text = "Cancelando a instalação…";
+        _cancelarInstalacao.Cancel();
+    }
+
+    /// <summary>
+    /// Instala primeiro só para a sua conta (sem pedir administrador: nada fica esperando um aviso do Windows
+    /// que pode não aparecer). Se o programa não tem instalador por conta, instala para o PC todo (com o aviso).
+    /// </summary>
+    private async Task<(int codigo, string saida)> InstalarProgramaAsync(string wingetId, CancellationToken ct)
+    {
+        const string comum = "-e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --source winget";
+        var r = await WingetAsync($"install --id {wingetId} --scope user {comum}", (int)LimiteInstalacao.TotalMinutes, ct);
+        if (r.codigo == SemInstaladorParaEssaConta)
+            r = await WingetAsync($"install --id {wingetId} {comum}", (int)LimiteInstalacao.TotalMinutes, ct);
+        return r;
+    }
+
+    /// <summary>0x8A150010: nenhum instalador serve para o pedido (aqui, nenhum instala só na conta da pessoa).</summary>
+    internal const int SemInstaladorParaEssaConta = unchecked((int)0x8A150010);
+
+    private static async Task<(int codigo, string saida)> WingetAsync(string argumentos, int minutos, CancellationToken cancelar = default)
     {
         var psi = new ProcessStartInfo("winget", argumentos)
         {
@@ -658,12 +744,17 @@ public partial class MainWindow
             using var p = Process.Start(psi)!;
             var saida = p.StandardOutput.ReadToEndAsync();
             var erro = p.StandardError.ReadToEndAsync();
-            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(minutos));
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancelar);
+            cts.CancelAfter(TimeSpan.FromMinutes(minutos));
             try { await p.WaitForExitAsync(cts.Token); }
             catch (OperationCanceledException)
             {
+                // Encerra o winget e o instalador que ele abriu (a árvore toda), para não deixar nada preso.
                 try { p.Kill(true); } catch { }
-                return (-1, "demorou demais e foi interrompido.");
+                try { await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15)); } catch { }
+                return cancelar.IsCancellationRequested
+                    ? (-3, "você cancelou a instalação.")
+                    : (-1, $"passou de {minutos} minutos e foi interrompido. Quase sempre é o instalador esperando uma resposta; tente instalar pelo site do programa.");
             }
             return (p.ExitCode, await saida + "\n" + await erro);
         }
@@ -680,7 +771,7 @@ public partial class MainWindow
 
     private static string ResumoWinget(int codigo, string saida)
     {
-        if (codigo is -1 or -2) return saida;
+        if (codigo is -1 or -2 or -3) return saida;
         var linha = saida.Split('\n', '\r').Select(l => l.Trim())
             .LastOrDefault(l => l.Length > 3 && !l.All(c => c is '-' or '\\' or '|' or '/' or '█' or '▒' or ' '));
         return $"{linha ?? "erro"} (código 0x{codigo:X8})";

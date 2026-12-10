@@ -771,6 +771,9 @@
                     </StackPanel>
                     <Button x:Name="BtnOtimDesfazerTudo" Grid.Column="1" Content="Desfazer tudo" Style="{StaticResource BotaoSecundario}" Margin="0,0,10,0"
                             Visibility="Collapsed" Click="OtimDesfazerTudo_Click"/>
+                    <!-- Só aparece enquanto um programa está sendo instalado: interrompe a instalação de verdade. -->
+                    <Button x:Name="BtnOtimCancelar" Grid.Column="1" Content="Cancelar instalação" Style="{StaticResource BotaoSecundario}" Margin="0,0,10,0"
+                            Visibility="Collapsed" Click="OtimCancelar_Click"/>
                     <Button x:Name="BtnOtimAplicar" Grid.Column="2" Style="{StaticResource BotaoPrimario}" MinWidth="150" Click="OtimAplicar_Click">
                         <StackPanel Orientation="Horizontal">
                             <Path x:Name="EscudoAplicar" Width="12" Height="14" Stretch="Uniform" StrokeThickness="2.2" StrokeLineJoin="Round" Margin="0,0,8,0" VerticalAlignment="Center" Visibility="Collapsed"
