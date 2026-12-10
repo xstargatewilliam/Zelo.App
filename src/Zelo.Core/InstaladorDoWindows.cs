@@ -63,7 +63,13 @@ public static class InstaladorDoWindows
             return "A instalação travada foi encerrada e o Windows Installer voltou a aceitar instalações.";
 
         log("   Windows Installer: continua ocupado; parando o serviço do Windows Installer.");
-        await Executor.PowerShellAsync("Stop-Service -Name msiserver -Force -ErrorAction Stop", ct);
+        // Com limite: parar um serviço travado também pode travar.
+        using (var limite = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            limite.CancelAfter(TimeSpan.FromMinutes(2));
+            try { await Executor.PowerShellAsync("Stop-Service -Name msiserver -Force -ErrorAction Stop", limite.Token); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { log("   Windows Installer: o serviço não parou em 2 minutos."); }
+        }
         if (await EsperarLivreAsync(TimeSpan.FromSeconds(60), ct))
             return "O serviço do Windows Installer foi reiniciado e voltou a aceitar instalações.";
         return "O Windows Installer continua ocupado. Reinicie o PC (Iniciar → Energia → Reiniciar; \"Desligar\" não resolve).";
