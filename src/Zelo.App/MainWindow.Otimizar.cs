@@ -530,6 +530,18 @@ public partial class MainWindow
                 }
             }
             BtnOtimCancelar.Visibility = Visibility.Collapsed;
+            // Uma instalação interrompida pode deixar o Windows Installer preso, barrando qualquer outra no PC.
+            if (programas.Count > 0 && (linhas.Any(l => l.Detalhe.Contains("cancelou") || l.Detalhe.Contains("foi interrompido")))
+                && InstaladorDoWindows.Ocupado() == true)
+            {
+                TxtOtimProgresso.Text = "Conferindo se o instalador do Windows ficou livre…";
+                if (!await InstaladorDoWindows.EsperarLivreAsync(TimeSpan.FromSeconds(45), CancellationToken.None))
+                {
+                    linhas.Add(LinhaResultado.Falhou("O instalador do Windows ficou ocupado",
+                        "Enquanto isso, nenhum outro programa instala (\"Outra instalação já está em andamento\"). Reinicie o PC: Iniciar → Energia → Reiniciar (\"Desligar\" não resolve)."));
+                    await RegistrarAsync("Otimizar: o Windows Installer continuou ocupado depois de interromper a instalação; pedido para reiniciar o PC.");
+                }
+            }
             if (programas.Count > 0) resumo.Add($"{instalados} de {programas.Count} programa(s) instalado(s).");
         }
         catch (Exception ex)
