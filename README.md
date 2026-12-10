@@ -93,6 +93,7 @@ Na aba **Otimizar**, você escolhe como usa o PC (Jogos, Trabalho, Estudos, Edi�
 - **O que ele nunca faz**: desligar o Windows Update, o antivírus, o Firewall ou o Controle de Conta de Usuário; remover a Microsoft Store, o Edge ou partes do sistema; usar scripts de terceiros.
 - **Apps que vieram com o Windows** são removidos na **sua** conta (não pelo serviço), porque é lá que eles ficam instalados. Ligado = remover.
 - Dá para **buscar**, ver só os **Marcados** ou **Já aplicados**, abrir os ajustes de **Outros perfis** e fechar os grupos que não interessam. O selo **pede confirmação** indica os grupos que abrem o aviso do Windows.
+- Programas escolhidos são instalados um por vez, primeiro só na sua conta (sem o aviso de administrador) e, se o programa não tiver essa opção, para o PC todo. Enquanto instala, o Zelo mostra o tempo e um botão **Cancelar instalação**, que encerra o instalador de verdade (um instalador travado impede qualquer outra instalação no PC).
 - Antes de aplicar, o Zelo mostra a lista do que vai mudar. No fim, mostra item por item o que deu certo e o que não deu, e por quê. Quando o próprio Windows bloqueia uma configuração (como os Widgets em algumas versões), o Zelo não força: mostra o caminho para fazer à mão.
 - A seção **Avançado** mexe em áreas sensíveis sem desligar proteções (ex.: o Windows Update não reiniciar sozinho, verificação do antivírus mais leve, desligar a hibernação). Nada ali vem marcado.
 
